@@ -19,6 +19,7 @@ import {
   matchNumber,
   matchValue,
   moveToNextAllowedDay,
+  usesPolicyHistory,
 } from './logic.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -532,5 +533,62 @@ describe('fallbackValidation', () => {
 
   it('passes ordinary addresses', () => {
     expect(fallbackValidation('jordan@acmeinsurance.org').status).toBe('valid')
+  })
+})
+
+// ============================================================================
+// Win-back: policy history rules + exact account_status
+// ============================================================================
+
+describe('win-back (prior customer, policy expired > 180 days ago)', () => {
+  const daysAgo = (n: number) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10)
+  const winBack = {
+    groups: [{
+      rules: [
+        { field: 'account_status', operator: 'is', value: 'prior_customer' },
+        { field: 'policy_expiration', operator: 'more_than_days_ago', value: '180' },
+      ]
+    }]
+  }
+  const accounts = [
+    { account_unique_id: 'LAPSED', account_status: 'prior_customer' },          // qualifies
+    { account_unique_id: 'RECENT', account_status: 'prior_customer' },          // last policy ended 30 days ago
+    { account_unique_id: 'STILL_ACTIVE', account_status: 'prior_customer' },    // has an Active policy
+    { account_unique_id: 'PENDING', account_status: 'prior_customer' },         // has a Pending Active policy
+    { account_unique_id: 'NO_POLICIES', account_status: 'prior_customer' },     // no policy history
+    { account_unique_id: 'CUSTOMER', account_status: 'customer' },              // not a prior customer
+  ]
+  const history = [
+    { account_id: 'LAPSED', policy_status: 'Expired', expiration_date: daysAgo(400) },
+    { account_id: 'LAPSED', policy_status: 'Cancelled', expiration_date: daysAgo(300) },
+    { account_id: 'RECENT', policy_status: 'Expired', expiration_date: daysAgo(500) },
+    { account_id: 'RECENT', policy_status: 'Expired', expiration_date: daysAgo(30) },
+    { account_id: 'STILL_ACTIVE', policy_status: 'Expired', expiration_date: daysAgo(400) },
+    { account_id: 'STILL_ACTIVE', policy_status: 'Active', expiration_date: daysAgo(200) },
+    { account_id: 'PENDING', policy_status: 'Expired', expiration_date: daysAgo(400) },
+    { account_id: 'PENDING', policy_status: 'Pending Active', expiration_date: null },
+    { account_id: 'CUSTOMER', policy_status: 'Expired', expiration_date: daysAgo(400) },
+  ]
+  const active = history.filter(p => p.policy_status === 'Active')
+
+  it('detects that the rule needs policy history', () => {
+    expect(usesPolicyHistory(winBack)).toBe(true)
+    expect(usesPolicyHistory({ groups: [{ rules: [{ field: 'policy_expiration', operator: 'in_next_days', value: '30' }] }] })).toBe(false)
+  })
+
+  it('only matches lapsed prior customers with no policy in force', () => {
+    const ids = filterAccountsByConfig(accounts, active, winBack, {}, {}, history).map(a => a.account_unique_id)
+    expect(ids).toEqual(['LAPSED'])
+  })
+
+  it('matched nobody when only Active policies were visible (the old bug)', () => {
+    expect(filterAccountsByConfig(accounts, active, winBack)).toEqual([])
+  })
+
+  it('account_status "customer" no longer matches "prior_customer"', () => {
+    const config = { groups: [{ rules: [{ field: 'account_status', operator: 'is', value: 'customer' }] }] }
+    expect(filterAccountsByConfig(accounts, [], config).map(a => a.account_unique_id)).toEqual(['CUSTOMER'])
+    const notPrior = { groups: [{ rules: [{ field: 'account_status', operator: 'is_not_any', value: 'prospect,prior_customer,lead' }] }] }
+    expect(filterAccountsByConfig(accounts, [], notPrior).map(a => a.account_unique_id)).toEqual(['CUSTOMER'])
   })
 })

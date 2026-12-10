@@ -17,6 +17,7 @@ import {
   getFinalSendEmailNodeId,
   getScheduledDateTimeUTC,
   moveToNextAllowedDay,
+  usesPolicyHistory,
 } from './logic.ts'
 import { beginJobRun, completeJobRun } from '../_shared/jobRuns.ts'
 
@@ -563,7 +564,22 @@ async function runDailyRefresh(
       }
 
       // Filter accounts based on non-date filter rules (policy type, etc.)
-      const filteredAccounts = filterAccountsByConfig(accounts, policies || [], filterConfig, lastSentByAccount, policyStatusByAccount)
+      // Backward-looking policy date rules (e.g. win-back "expired more than
+      // 180 days ago") need every policy, not just Active ones.
+      let policyHistory: any[] | null = null
+      if (usesPolicyHistory(filterConfig)) {
+        policyHistory = []
+        for (let i = 0; i < accountIds.length; i += POLICY_BATCH_SIZE) {
+          const { data: rows, error: histError } = await supabase
+            .from('policies')
+            .select('account_id, expiration_date, effective_date, policy_status')
+            .in('account_id', accountIds.slice(i, i + POLICY_BATCH_SIZE))
+          if (histError) console.log(`[${automation.name}] Policy history batch error:`, histError.message)
+          if (rows) policyHistory.push(...rows)
+        }
+      }
+
+      const filteredAccounts = filterAccountsByConfig(accounts, policies || [], filterConfig, lastSentByAccount, policyStatusByAccount, policyHistory)
       console.log(`[${automation.name}] Filtered accounts: ${filteredAccounts?.length || 0}, date trigger rules: ${dateTriggerRules?.length || 0}`)
 
       // Handle non-date-based automations (immediate/activation-based)
@@ -1079,7 +1095,16 @@ async function accountMatchesFilterConfig(
     if (sentRows && sentRows.length > 0) lastSentByAccount[accountId] = sentRows[0].updated_at
   }
 
-  const matched = filterAccountsByConfig([account], policies || [], filterConfig, lastSentByAccount, policyStatusByAccount)
+  let policyHistory: any[] | null = null
+  if (usesPolicyHistory(filterConfig)) {
+    const { data: rows } = await supabase
+      .from('policies')
+      .select('account_id, expiration_date, effective_date, policy_status')
+      .eq('account_id', accountId)
+    policyHistory = rows || []
+  }
+
+  const matched = filterAccountsByConfig([account], policies || [], filterConfig, lastSentByAccount, policyStatusByAccount, policyHistory)
   if (matched.length > 0) return { matches: true }
   return { matches: false, reason: 'Account no longer matches the automation filter criteria' }
 }
@@ -1348,7 +1373,19 @@ async function runReconciliation(
         }
       }
 
-      const matched = filterAccountsByConfig(accounts, policies, filterConfig, lastSentByAccount, policyStatusByAccount)
+      let policyHistory: any[] | null = null
+      if (usesPolicyHistory(filterConfig)) {
+        policyHistory = []
+        for (let i = 0; i < accountIds.length; i += BATCH) {
+          const { data } = await supabase
+            .from('policies')
+            .select('account_id, expiration_date, effective_date, policy_status')
+            .in('account_id', accountIds.slice(i, i + BATCH))
+          if (data) policyHistory.push(...data)
+        }
+      }
+
+      const matched = filterAccountsByConfig(accounts, policies, filterConfig, lastSentByAccount, policyStatusByAccount, policyHistory)
       const matchedIds = new Set(matched.map((a: any) => a.account_unique_id))
 
       // Enrollment history for limit checks (per account:template).

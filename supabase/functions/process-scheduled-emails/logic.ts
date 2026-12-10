@@ -310,15 +310,58 @@ export function getFinalSendEmailNodeId(nodes: any[]): string | null {
 // ============================================================================
 
 /**
+ * Date operators that look backward in time. A policy_expiration /
+ * policy_effective rule using one of these is about policy HISTORY (e.g. a
+ * win-back "policy expired more than 180 days ago"), so it must see expired and
+ * cancelled policies, not just Active ones — a prior customer has no Active
+ * policies at all.
+ */
+export const PAST_DATE_OPERATORS = ['more_than_days_ago', 'less_than_days_ago', 'exactly_days_ago', 'before']
+
+/** Policy statuses that mean the account still has coverage in force. */
+const IN_FORCE_STATUSES = ['active', 'pending active']
+
+/** True when the filter has a backward-looking policy date rule that needs all policy statuses. */
+export function usesPolicyHistory(filterConfig: any): boolean {
+  return (filterConfig?.groups || []).some((g: any) => (g.rules || []).some((r: any) =>
+    (r.field === 'policy_expiration' || r.field === 'policy_effective') && PAST_DATE_OPERATORS.includes(r.operator)))
+}
+
+/** Exact-token status match (so "customer" never matches "prior_customer"). */
+function matchStatus(actual: string, filterValue: string, operator: string): boolean {
+  const wanted = filterValue.split(',').map(v => v.trim().toLowerCase()).filter(Boolean)
+  const hit = wanted.includes(actual.trim().toLowerCase())
+  switch (operator) {
+    case 'equals':
+    case 'is':
+    case 'is_any':
+    case 'in':
+      return hit
+    case 'not_equals':
+    case 'is_not':
+    case 'is_not_any':
+    case 'not_in':
+      return !hit
+    default:
+      return matchValue(actual, filterValue, operator)
+  }
+}
+
+/**
  * Filter accounts based on non-date filter rules in the filter config
  * Handles filters like customer_status, policy_type, etc.
+ *
+ * `policies` are the accounts' Active policies. `allPolicies` (any status) is
+ * used only for backward-looking policy date rules; when omitted those rules
+ * fall back to `policies`.
  */
 export function filterAccountsByConfig(
   accounts: any[],
   policies: any[],
   filterConfig: any,
   lastSentByAccount: Record<string, string> = {},
-  policyStatusByAccount: Record<string, string[]> = {}
+  policyStatusByAccount: Record<string, string[]> = {},
+  allPolicies: any[] | null = null
 ): any[] {
   const groups = filterConfig?.groups || []
 
@@ -326,8 +369,16 @@ export function filterAccountsByConfig(
     return accounts // No filters, return all accounts
   }
 
+  const groupByAccount = (list: any[]) => {
+    const map: Record<string, any[]> = {}
+    for (const p of list || []) (map[p.account_id] ||= []).push(p)
+    return map
+  }
+  const activeByAccount = groupByAccount(policies)
+  const historyByAccount = allPolicies ? groupByAccount(allPolicies) : activeByAccount
+
   return accounts.filter(account => {
-    const accountPolicies = policies.filter((p: any) => p.account_id === account.account_unique_id)
+    const accountPolicies = activeByAccount[account.account_unique_id] || []
 
     // Check if account matches ANY group (OR between groups)
     return groups.some((group: any) => {
@@ -348,7 +399,7 @@ export function filterAccountsByConfig(
           case 'customer_status':
           case 'account_status': {
             const accountStatus = (account.customer_status || account.account_status || '').toLowerCase()
-            return matchValue(accountStatus, value, rule.operator)
+            return matchStatus(accountStatus, value, rule.operator)
           }
 
           case 'active_policy_type':
@@ -453,6 +504,23 @@ export function filterAccountsByConfig(
           case 'policy_effective':
           case 'policy_expiration': {
             const dateField = rule.field === 'policy_expiration' ? 'expiration_date' : 'effective_date'
+            if (PAST_DATE_OPERATORS.includes(rule.operator)) {
+              // Policy history: compare the account's MOST RECENT date across all
+              // policies, so "expired more than 180 days ago" means the last policy
+              // ended that long ago (not that some old policy did while a newer
+              // one is still in force or only just lapsed).
+              // History rules are for lapsed accounts only: any policy still in
+              // force (Active / Pending Active) disqualifies the account.
+              const history = historyByAccount[account.account_unique_id] || []
+              if (accountPolicies.length > 0) return false
+              if (history.some((p: any) => IN_FORCE_STATUSES.includes((p.policy_status || '').toLowerCase().trim()))) return false
+              const dates = history
+                .map((p: any) => p[dateField])
+                .filter((d: any) => d && !isNaN(new Date(d).getTime()))
+              if (dates.length === 0) return false
+              const latest = dates.reduce((a: any, b: any) => (new Date(b) > new Date(a) ? b : a))
+              return matchDate(latest, rule)
+            }
             // Match if ANY active policy's date satisfies the rule.
             return accountPolicies.some((p: any) => matchDate(p[dateField], rule))
           }
